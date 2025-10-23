@@ -1,0 +1,9 @@
+SPARQLWrapper
+requests
+bs4
+sacrebleu
+# torch
+typing
+tqdm
+spacy
+nltk

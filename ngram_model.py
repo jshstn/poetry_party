@@ -1,0 +1,139 @@
+ # Author: James Shatalov-Stein
+""" This file represents a class that uses ngrams to model the poems and predicts a line based 
+on its syllable count and word frequency/ngrams. It has a cli that trains and inferences
+"""
+import os
+from typing import Sequence
+import random
+
+from spacy.lang.ru import Russian
+from spacy.lang.en import English
+from nltk.util import ngrams
+from nltk import ConditionalFreqDist, FreqDist
+import pickle
+from tqdm import tqdm
+import restrict_sample as rs
+
+START = '<s>'
+END = '</s>'
+LINE_BREAK = '<br>'
+
+class Ngram_model:
+    def __init__(self, training_files:Sequence[str], *, ngrams:int=3, language='en'):
+        self.vocab = FreqDist()
+        self.lang = language
+        self.n = ngrams
+        self.fallbacks = []
+        self.get_vocab_and_ngrams(training_files, n=self.n)
+
+
+#@TODO: add interpolation & backoff options, smoothing
+    def get_vocab_and_ngrams(self, text_files:Sequence[str], *, n:int=3):
+        all_grams = []
+        fallbacks = [[] for i in range(n-1)]
+        for file in tqdm(text_files):
+            with open(file, 'rt') as f:
+                # prev_line=None
+                # prevs = [LINE_BREAK]
+                # if prev_line:
+                #     prevs = prev_line[-self.n+2:] + prevs
+
+                for line in f:
+                    if line.strip():
+                        tokens = self.tokenize(line.strip().lower()) # + [LINE_BREAK]
+                        self.vocab.update(tokens)
+                        all_tokens = [START]*(n-1) + tokens #+ [END]*(n-1)
+                        grams = ngrams(all_tokens, n)
+                        all_grams.extend([(','.join(gram[:n-1]), gram[n-1]) for gram in grams])
+                        for i in range(1, n):
+                            fallback_grams = ngrams(all_tokens[i:], i)
+                            fallbacks[i-1].extend([(','.join(gram[:i-1]), gram[i-1]) for gram in fallback_grams])
+        self.ngrams = ConditionalFreqDist(all_grams)
+        self.fallbacks = [ConditionalFreqDist(fallback) for fallback in fallbacks]
+
+    @staticmethod
+    def tokenize(text:str):
+        nlp = Russian()
+        doc = nlp(text)
+        return [token.text for token in doc]
+
+    def instance_sample(self, prompt:Sequence[str]):
+        """Given a preceding text this produces a probabilty distribution for what could come next."""
+        while len(prompt) < self.n:
+            prompt = [START] + prompt
+        if len(self.ngrams[','.join(prompt[1-self.n:])]) == 0:
+            for i, fallback in enumerate(self.fallbacks[::-1]):
+                if len(fallback[','.join(prompt[1-self.n-i:])]) > 0:
+                    return fallback[','.join(prompt[1-self.n-i:])]
+            # the final fallback
+            # return self.vocab
+        return self.ngrams[','.join(prompt[1-self.n:])]
+
+    def predict_from_sample(self, sample: FreqDist, *, do_sample=False, top_k=None):
+        """Makes a prediction given a probability distribution for what could come next.
+        It returns the maximum likelihood token, unless do_sample is turned on
+        in which case a random sampling of the distribution is performed.
+        top_k restricts that random sampling to the most likely k tokens."""
+        if do_sample:
+            sub_sample = FreqDist(word for word, count in sample.most_common(top_k) for i in range(count))
+            s = random.randint(0, sub_sample.N())
+            for word, count in sub_sample.most_common():
+                s -=count
+                if s <=0:
+                    return word
+        return sample.max()
+
+    def do_line(self, prompt:str="я вас любил", *, syll_per_line:int=10,
+                do_sample=False, top_k=None, include_prompt=True):
+        """Makes predictions for every token until a line has reached the length dictated in
+         syll_per_line, (or until the line is 30 tokens long, in case of mishaps)."""
+        line = self.tokenize(prompt)
+        syllable_count = 0
+        if include_prompt:
+            for token in line:
+                syllable_count += rs.count_syllables(token)
+        else:
+            prompt_len = len(line)
+        while syllable_count < syll_per_line and len(line) < 30:
+            subsample = self.instance_sample(line)
+            new_word = self.predict_from_sample(subsample, do_sample=do_sample, top_k=top_k)
+            line.append(new_word)
+            syllable_count += rs.count_syllables(new_word)
+        if not include_prompt:
+            line = line[prompt_len:]
+        print(' '.join(line))
+        return line
+
+def get_file_names(directory):
+    return [directory + os.sep + bit for bit in os.listdir(directory)]
+
+if __name__ == '__main__':
+    import argparse
+    parser = argparse.ArgumentParser(description='''An ngram based language model with 
+        that generates lines of fixed syllable counts.''')
+    parser.add_argument('model_path', help='''the location of an existing ngram model or a 
+        location to save the model generated by this tool.''')
+    parser.add_argument('data_dirs', nargs='+', type=str, help='''directories containing 
+        cleaned data''')
+    parser.add_argument('-n', type=int, default=3, help='''ngram size in tokens''')
+    parser.add_argument('-l', default='ru', help='''Language of data, currently 
+        only designed for Russian''')
+    parser.add_argument('--prompt', '-p', type=str, help='''String to start off poem.''')
+    parser.add_argument('--sample', action='store_true', help='''Flag that activates sampling 
+        from ngram-generated probability distribution''')
+    parser.add_argument('--top-k', type=int, default=None, help='''top-k for sampling 
+        (sample from most likely k tokens in distribution)''')
+    args = parser.parse_args()
+
+    if os.path.exists(args.model_path):
+        with open(args.model_path, 'rb') as l:
+            ngram_model = pickle.load(l)
+    else:
+        files = [i for directory in args.data_dirs for i in get_file_names(directory) ]
+        ngram_model = Ngram_model(files, ngrams=args.n, language=args.l)
+
+        with open(args.model_path, 'wb') as d:
+            pickle.dump(ngram_model, d)
+    line = ngram_model.do_line(prompt=args.prompt)
+    for i in range(9):
+        line = ngram_model.do_line(' '.join(line), do_sample=args.sample, top_k=args.top_k, include_prompt=False)
